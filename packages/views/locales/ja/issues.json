@@ -80,6 +80,7 @@
     "sort_start_date": "開始日",
     "sort_due_date": "期限",
     "sort_created": "作成日",
+    "sort_last_edited": "最終編集",
     "sort_title": "タイトル",
     "card_priority": "優先度",
     "card_description": "説明",
@@ -477,5 +478,20 @@
     "row_backlog_hint": "エージェントを一時停止のままにします",
     "row_todo_label": "未着手",
     "row_todo_hint": "エージェントを開始します"
+  },
+  "merge_requests": {
+    "title": "マージリクエスト",
+    "show_more": "さらに {{count}} 件を表示",
+    "show_less": "折りたたむ",
+    "state": {
+      "open": "オープン",
+      "merged": "マージ済み",
+      "closed": "クローズ済み",
+      "locked": "ロック済み"
+    }
+  },
+  "gitlab_issue": {
+    "title": "GitLab Issue",
+    "assignee_label": "GitLab"
   }
 }
