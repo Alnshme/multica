@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
+import { MULTICA_LOCALE_HEADER } from "./lib/locale-routing";
 import { proxy } from "./proxy";
 
 function makeRequest(path: string, cookies: Record<string, string> = {}) {
@@ -14,6 +15,11 @@ function makeRequest(path: string, cookies: Record<string, string> = {}) {
 
 function redirectLocation(path: string, cookies: Record<string, string> = {}) {
   return proxy(makeRequest(path, cookies)).headers.get("location");
+}
+
+function restoreEnv(key: string, value: string | undefined) {
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
 }
 
 describe("proxy legacy workspace route redirects", () => {
@@ -34,11 +40,14 @@ describe("proxy legacy workspace route redirects", () => {
     ["skills", "/acme/skills"],
     ["settings", "/acme/settings"],
     ["usage", "/acme/usage"],
-  ])("redirects legacy /%s URLs through the last workspace slug", (segment, expectedPath) => {
-    expect(redirectLocation(`/${segment}?tab=all`, sessionCookies)).toBe(
-      `https://app.multica.test${expectedPath}?tab=all`,
-    );
-  });
+  ])(
+    "redirects legacy /%s URLs through the last workspace slug",
+    (segment, expectedPath) => {
+      expect(redirectLocation(`/${segment}?tab=all`, sessionCookies)).toBe(
+        `https://app.multica.test${expectedPath}?tab=all`,
+      );
+    },
+  );
 
   it("preserves nested legacy paths and query strings", () => {
     expect(
@@ -60,5 +69,94 @@ describe("proxy legacy workspace route redirects", () => {
 
   it("does not redirect workspace-scoped URLs whose first segment is already a slug", () => {
     expect(redirectLocation("/acme/squads", sessionCookies)).toBeNull();
+  });
+});
+
+describe("proxy runtime upstream rewrites", () => {
+  it("rewrites API requests to the runtime API origin", () => {
+    const previous = process.env.REMOTE_API_URL;
+    process.env.REMOTE_API_URL = "http://backend:8080";
+    try {
+      const res = proxy(makeRequest("/api/config?x=1"));
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-middleware-rewrite")).toBe(
+        "http://backend:8080/api/config?x=1",
+      );
+    } finally {
+      restoreEnv("REMOTE_API_URL", previous);
+    }
+  });
+
+  it("rewrites docs requests to the runtime docs origin", () => {
+    const previous = process.env.DOCS_URL;
+    process.env.DOCS_URL = "http://docs:4000";
+    try {
+      const res = proxy(makeRequest("/docs/zh/agents"));
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-middleware-rewrite")).toBe(
+        "http://docs:4000/docs/zh/agents",
+      );
+    } finally {
+      restoreEnv("DOCS_URL", previous);
+    }
+  });
+
+  it("rewrites websocket requests to the runtime API origin", () => {
+    const previous = process.env.REMOTE_API_URL;
+    process.env.REMOTE_API_URL = "http://backend:8080";
+    try {
+      const res = proxy(makeRequest("/ws"));
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-middleware-rewrite")).toBe(
+        "http://backend:8080/ws",
+      );
+    } finally {
+      restoreEnv("REMOTE_API_URL", previous);
+    }
+  });
+
+  it("does not rewrite frontend auth callback pages", () => {
+    const previous = process.env.REMOTE_API_URL;
+    process.env.REMOTE_API_URL = "http://backend:8080";
+    try {
+      const res = proxy(makeRequest("/auth/callback"));
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-middleware-rewrite")).toBeNull();
+      expect(
+        res.headers.get(`x-middleware-request-${MULTICA_LOCALE_HEADER}`),
+      ).toBe("en");
+    } finally {
+      restoreEnv("REMOTE_API_URL", previous);
+    }
+  });
+});
+
+describe("proxy root and locale handling", () => {
+  it("redirects logged-in root visits to the last workspace", () => {
+    const res = proxy(
+      makeRequest("/", {
+        multica_logged_in: "1",
+        last_workspace_slug: "acme",
+      }),
+    );
+
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location")).toBe(
+      "https://app.multica.test/acme/issues",
+    );
+  });
+
+  it("forwards locale on login requests", () => {
+    const res = proxy(makeRequest("/login", { "multica-locale": "zh-Hans" }));
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("location")).toBeNull();
+    expect(
+      res.headers.get(`x-middleware-request-${MULTICA_LOCALE_HEADER}`),
+    ).toBe("zh-Hans");
   });
 });
