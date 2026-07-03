@@ -13,24 +13,26 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/logger"
+	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 type ProjectResponse struct {
-	ID          string  `json:"id"`
-	WorkspaceID string  `json:"workspace_id"`
-	Title       string  `json:"title"`
-	Description *string `json:"description"`
-	Icon        *string `json:"icon"`
-	Status      string  `json:"status"`
-	Priority    string  `json:"priority"`
-	LeadType    *string `json:"lead_type"`
-	LeadID      *string `json:"lead_id"`
-	CreatedAt   string  `json:"created_at"`
-	UpdatedAt   string  `json:"updated_at"`
-	IssueCount  int64   `json:"issue_count"`
-	DoneCount   int64   `json:"done_count"`
+	ID          string   `json:"id"`
+	WorkspaceID string   `json:"workspace_id"`
+	Title       string   `json:"title"`
+	Description *string  `json:"description"`
+	Icon        *string  `json:"icon"`
+	Status      string   `json:"status"`
+	Priority    string   `json:"priority"`
+	LeadType    *string  `json:"lead_type"`
+	LeadID      *string  `json:"lead_id"`
+	TeamIDs     []string `json:"team_ids"`
+	CreatedAt   string   `json:"created_at"`
+	UpdatedAt   string   `json:"updated_at"`
+	IssueCount  int64    `json:"issue_count"`
+	DoneCount   int64    `json:"done_count"`
 	// ResourceCount is a breadcrumb pointing at the sub-collection at
 	// /api/projects/{id}/resources. Resources themselves stay out of this
 	// payload to keep parent metadata and child collections separate; clients
@@ -49,8 +51,11 @@ func projectToResponse(p db.Project) ProjectResponse {
 		Priority:    p.Priority,
 		LeadType:    textToPtr(p.LeadType),
 		LeadID:      uuidToPtr(p.LeadID),
-		CreatedAt:   timestampToString(p.CreatedAt),
-		UpdatedAt:   timestampToString(p.UpdatedAt),
+		// Always a non-nil slice so no endpoint can serialize team_ids as null;
+		// the frontend zod schema rejects null and would blank the surface.
+		TeamIDs:   []string{},
+		CreatedAt: timestampToString(p.CreatedAt),
+		UpdatedAt: timestampToString(p.UpdatedAt),
 	}
 }
 
@@ -70,6 +75,60 @@ func (h *Handler) loadProjectResourceCount(ctx context.Context, projectID pgtype
 	return rows[0].ResourceCount
 }
 
+// attachProjectTeams loads the team links for a single project. Callers pass the
+// pgtype.UUIDs they already hold (from the sqlc row) instead of re-parsing the
+// string form on the response. The error is returned rather than swallowed so
+// callers can log it — a silent failure here serializes team_ids as [] and
+// blanks the project's team affiliation in the UI.
+func (h *Handler) attachProjectTeams(ctx context.Context, resp *ProjectResponse, workspaceID, projectID pgtype.UUID) error {
+	teams, err := h.Queries.ListProjectTeams(ctx, db.ListProjectTeamsParams{
+		WorkspaceID: workspaceID,
+		ProjectID:   projectID,
+	})
+	if err != nil {
+		return err
+	}
+	resp.TeamIDs = make([]string, len(teams))
+	for i, team := range teams {
+		resp.TeamIDs[i] = uuidToString(team.ID)
+	}
+	return nil
+}
+
+func (h *Handler) resolveProjectTeamIDs(ctx context.Context, workspaceID pgtype.UUID, raw []string) ([]pgtype.UUID, bool, string) {
+	if len(raw) == 0 {
+		team, err := h.Queries.GetDefaultWorkspaceTeam(ctx, workspaceID)
+		if err != nil || !team.ID.Valid {
+			return nil, false, teamNotFoundMessage
+		}
+		if team.ArchivedAt.Valid {
+			return nil, false, teamArchivedMessage
+		}
+		return []pgtype.UUID{team.ID}, true, ""
+	}
+	ids := make([]pgtype.UUID, 0, len(raw))
+	seen := map[string]struct{}{}
+	for _, value := range raw {
+		id, err := parseStrictUUID(strings.TrimSpace(value))
+		if err != nil {
+			return nil, false, "invalid team_id"
+		}
+		key := uuidToString(id)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		if _, err := service.ValidateActiveTeam(ctx, h.Queries, workspaceID, id); err != nil {
+			return nil, false, teamResolveMessage(err)
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil, false, "team_ids must not be empty"
+	}
+	return ids, true, ""
+}
+
 type CreateProjectRequest struct {
 	Title       string                                `json:"title"`
 	Description *string                               `json:"description"`
@@ -79,6 +138,7 @@ type CreateProjectRequest struct {
 	LeadType    *string                               `json:"lead_type"`
 	LeadID      *string                               `json:"lead_id"`
 	Resources   []CreateProjectResourceRequestPayload `json:"resources,omitempty"`
+	TeamIDs     []string                              `json:"team_ids,omitempty"`
 }
 
 // CreateProjectResourceRequestPayload mirrors CreateProjectResourceRequest but
@@ -92,13 +152,14 @@ type CreateProjectResourceRequestPayload struct {
 }
 
 type UpdateProjectRequest struct {
-	Title       *string `json:"title"`
-	Description *string `json:"description"`
-	Icon        *string `json:"icon"`
-	Status      *string `json:"status"`
-	Priority    *string `json:"priority"`
-	LeadType    *string `json:"lead_type"`
-	LeadID      *string `json:"lead_id"`
+	Title       *string  `json:"title"`
+	Description *string  `json:"description"`
+	Icon        *string  `json:"icon"`
+	Status      *string  `json:"status"`
+	Priority    *string  `json:"priority"`
+	LeadType    *string  `json:"lead_type"`
+	LeadID      *string  `json:"lead_id"`
+	TeamIDs     []string `json:"team_ids"`
 }
 
 func (h *Handler) ListProjects(w http.ResponseWriter, r *http.Request) {
@@ -115,8 +176,17 @@ func (h *Handler) ListProjects(w http.ResponseWriter, r *http.Request) {
 	if p := r.URL.Query().Get("priority"); p != "" {
 		priorityFilter = pgtype.Text{String: p, Valid: true}
 	}
+	var teamFilter pgtype.UUID
+	if t := r.URL.Query().Get("team_id"); t != "" {
+		id, ok := parseUUIDOrBadRequest(w, t, "team_id")
+		if !ok {
+			return
+		}
+		teamFilter = id
+	}
 	projects, err := h.Queries.ListProjects(r.Context(), db.ListProjectsParams{
 		WorkspaceID: wsUUID,
+		TeamID:      teamFilter,
 		Status:      statusFilter,
 		Priority:    priorityFilter,
 	})
@@ -125,9 +195,12 @@ func (h *Handler) ListProjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Batch-fetch issue stats and resource counts for all projects
+	// Batch-fetch issue stats, resource counts, and team links for all projects
+	// in one query each — same shape as loadProjectIssueStats batching — so the
+	// list endpoint never N+1s per project row.
 	statsMap := make(map[string]db.GetProjectIssueStatsRow)
 	resourceCountMap := make(map[string]int64)
+	teamIDsMap := make(map[string][]string)
 	if len(projects) > 0 {
 		projectIDs := make([]pgtype.UUID, len(projects))
 		for i, p := range projects {
@@ -145,6 +218,18 @@ func (h *Handler) ListProjects(w http.ResponseWriter, r *http.Request) {
 				resourceCountMap[uuidToString(c.ProjectID)] = c.ResourceCount
 			}
 		}
+		teamRows, err := h.Queries.ListProjectTeamsByProjects(r.Context(), db.ListProjectTeamsByProjectsParams{
+			WorkspaceID: wsUUID,
+			ProjectIds:  projectIDs,
+		})
+		if err != nil {
+			slog.Error("failed to batch-load project teams", append(logger.RequestAttrs(r), "error", err)...)
+		} else {
+			for _, tr := range teamRows {
+				pid := uuidToString(tr.ProjectID)
+				teamIDsMap[pid] = append(teamIDsMap[pid], uuidToString(tr.ID))
+			}
+		}
 	}
 
 	resp := make([]ProjectResponse, len(projects))
@@ -155,6 +240,9 @@ func (h *Handler) ListProjects(w http.ResponseWriter, r *http.Request) {
 			resp[i].DoneCount = s.DoneCount
 		}
 		resp[i].ResourceCount = resourceCountMap[resp[i].ID]
+		if teams, ok := teamIDsMap[resp[i].ID]; ok {
+			resp[i].TeamIDs = teams
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"projects": resp, "total": len(resp)})
 }
@@ -180,6 +268,9 @@ func (h *Handler) GetProject(w http.ResponseWriter, r *http.Request) {
 	resp := projectToResponse(project)
 	resp.IssueCount, resp.DoneCount = h.loadProjectIssueStats(r.Context(), project.ID)
 	resp.ResourceCount = h.loadProjectResourceCount(r.Context(), project.ID)
+	if err := h.attachProjectTeams(r.Context(), &resp, project.WorkspaceID, project.ID); err != nil {
+		slog.Error("failed to attach project teams", append(logger.RequestAttrs(r), "error", err, "project_id", uuidToString(project.ID))...)
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -311,20 +402,13 @@ func (h *Handler) CreateProject(w http.ResponseWriter, r *http.Request) {
 		Priority:    priority,
 	}
 
-	// Without resources, keep the simple non-tx path.
-	if len(req.Resources) == 0 {
-		project, err := h.Queries.CreateProject(r.Context(), createParams)
-		if err != nil {
-			h.writeProjectWriteError(w, r, err, "create")
-			return
-		}
-		resp := projectToResponse(project)
-		h.publish(protocol.EventProjectCreated, workspaceID, "member", userID, map[string]any{"project": resp})
-		writeJSON(w, http.StatusCreated, resp)
+	teamIDs, ok, msg := h.resolveProjectTeamIDs(r.Context(), wsUUID, req.TeamIDs)
+	if !ok {
+		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
 
-	// Transactional path: project + all resources are atomic.
+	// Transactional path: project + team links + all resources are atomic.
 	tx, err := h.TxStarter.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to start transaction")
@@ -337,6 +421,16 @@ func (h *Handler) CreateProject(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.writeProjectWriteError(w, r, err, "create")
 		return
+	}
+	for _, teamID := range teamIDs {
+		if err := qtx.AddProjectTeam(r.Context(), db.AddProjectTeamParams{
+			WorkspaceID: wsUUID,
+			ProjectID:   project.ID,
+			TeamID:      teamID,
+		}); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to attach project team")
+			return
+		}
 	}
 
 	creator, _ := h.parseUserUUIDOrZero(userID)
@@ -379,6 +473,9 @@ func (h *Handler) CreateProject(w http.ResponseWriter, r *http.Request) {
 		resourceResp[i] = projectResourceToResponse(row)
 	}
 	resp := projectToResponse(project)
+	if err := h.attachProjectTeams(r.Context(), &resp, project.WorkspaceID, project.ID); err != nil {
+		slog.Error("failed to attach project teams", append(logger.RequestAttrs(r), "error", err, "project_id", uuidToString(project.ID))...)
+	}
 	resp.ResourceCount = int64(len(resourceResp))
 	h.publish(protocol.EventProjectCreated, workspaceID, "member", userID, map[string]any{"project": resp})
 	for _, rr := range resourceResp {
@@ -488,14 +585,103 @@ func (h *Handler) UpdateProject(w http.ResponseWriter, r *http.Request) {
 			params.LeadID = pgtype.UUID{Valid: false}
 		}
 	}
-	project, err := h.Queries.UpdateProject(r.Context(), params)
+	var (
+		replaceTeams bool
+		nextTeamIDs  []pgtype.UUID
+	)
+	if _, ok := rawFields["team_ids"]; ok {
+		replaceTeams = true
+		if len(req.TeamIDs) == 0 {
+			writeError(w, http.StatusBadRequest, "team_ids must not be empty")
+			return
+		}
+		var msg string
+		var valid bool
+		nextTeamIDs, valid, msg = h.resolveProjectTeamIDs(r.Context(), wsUUID, req.TeamIDs)
+		if !valid {
+			writeError(w, http.StatusBadRequest, msg)
+			return
+		}
+	}
+
+	tx, err := h.TxStarter.Begin(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to start transaction")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	qtx := h.Queries.WithTx(tx)
+
+	if replaceTeams {
+		next := map[string]struct{}{}
+		for _, id := range nextTeamIDs {
+			next[uuidToString(id)] = struct{}{}
+		}
+		prevTeams, err := qtx.ListProjectTeams(r.Context(), db.ListProjectTeamsParams{
+			WorkspaceID: wsUUID,
+			ProjectID:   prevProject.ID,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load project teams")
+			return
+		}
+		for _, team := range prevTeams {
+			if _, keep := next[uuidToString(team.ID)]; keep {
+				continue
+			}
+			issueCount, err := qtx.CountProjectIssuesByTeam(r.Context(), db.CountProjectIssuesByTeamParams{
+				WorkspaceID: wsUUID,
+				ProjectID:   prevProject.ID,
+				TeamID:      team.ID,
+			})
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to validate project teams")
+				return
+			}
+			if issueCount > 0 {
+				writeError(w, http.StatusConflict, "cannot remove a team that still has project issues")
+				return
+			}
+			autopilotCount, err := qtx.CountActiveProjectAutopilotsByTeam(r.Context(), db.CountActiveProjectAutopilotsByTeamParams{
+				WorkspaceID: wsUUID,
+				ProjectID:   prevProject.ID,
+				TeamID:      team.ID,
+			})
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to validate project teams")
+				return
+			}
+			if autopilotCount > 0 {
+				writeError(w, http.StatusConflict, "cannot remove a team used by active project autopilots")
+				return
+			}
+		}
+	}
+	project, err := qtx.UpdateProject(r.Context(), params)
 	if err != nil {
 		h.writeProjectWriteError(w, r, err, "update")
+		return
+	}
+	if replaceTeams {
+		if err := qtx.ReplaceProjectTeams(r.Context(), db.ReplaceProjectTeamsParams{
+			WorkspaceID: wsUUID,
+			ProjectID:   project.ID,
+			TeamIds:     nextTeamIDs,
+		}); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to update project teams")
+			return
+		}
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to commit project update")
 		return
 	}
 	resp := projectToResponse(project)
 	resp.IssueCount, resp.DoneCount = h.loadProjectIssueStats(r.Context(), project.ID)
 	resp.ResourceCount = h.loadProjectResourceCount(r.Context(), project.ID)
+	if err := h.attachProjectTeams(r.Context(), &resp, project.WorkspaceID, project.ID); err != nil {
+		slog.Error("failed to attach project teams", append(logger.RequestAttrs(r), "error", err, "project_id", uuidToString(project.ID))...)
+	}
 	h.publish(protocol.EventProjectUpdated, workspaceID, "member", userID, map[string]any{"project": resp})
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -758,9 +944,13 @@ func (h *Handler) SearchProjects(w http.ResponseWriter, r *http.Request) {
 		total = results[0].totalCount
 	}
 
-	// Batch-fetch issue stats and resource counts
+	// Batch-fetch issue stats, resource counts, and team links. Search is the
+	// only project endpoint that previously never attached teams, so it
+	// serialized team_ids as [] for every hit; without the team links the
+	// frontend cannot render project team affiliation for search results.
 	statsMap := make(map[string]db.GetProjectIssueStatsRow)
 	resourceCountMap := make(map[string]int64)
+	teamIDsMap := make(map[string][]string)
 	if len(results) > 0 {
 		projectIDs := make([]pgtype.UUID, len(results))
 		for i, r := range results {
@@ -778,6 +968,18 @@ func (h *Handler) SearchProjects(w http.ResponseWriter, r *http.Request) {
 				resourceCountMap[uuidToString(c.ProjectID)] = c.ResourceCount
 			}
 		}
+		teamRows, err := h.Queries.ListProjectTeamsByProjects(ctx, db.ListProjectTeamsByProjectsParams{
+			WorkspaceID: wsUUID,
+			ProjectIds:  projectIDs,
+		})
+		if err != nil {
+			slog.Error("failed to batch-load project teams", append(logger.RequestAttrs(r), "error", err)...)
+		} else {
+			for _, tr := range teamRows {
+				pid := uuidToString(tr.ProjectID)
+				teamIDsMap[pid] = append(teamIDsMap[pid], uuidToString(tr.ID))
+			}
+		}
 	}
 
 	resp := make([]SearchProjectResponse, len(results))
@@ -788,6 +990,9 @@ func (h *Handler) SearchProjects(w http.ResponseWriter, r *http.Request) {
 			pr.DoneCount = s.DoneCount
 		}
 		pr.ResourceCount = resourceCountMap[pr.ID]
+		if teams, ok := teamIDsMap[pr.ID]; ok {
+			pr.TeamIDs = teams
+		}
 		spr := SearchProjectResponse{
 			ProjectResponse: pr,
 			MatchSource:     row.matchSource,

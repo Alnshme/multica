@@ -6,7 +6,7 @@ import (
 )
 
 func TestBuildSearchQuery_SingleTerm(t *testing.T) {
-	query, args := buildSearchQuery("Hello", []string{"Hello"}, 0, false, false)
+	query, args := buildSearchQuery("Hello", []string{"Hello"}, 0, "", false, false)
 
 	// Pattern should be lowercased in Go.
 	if args[0] != "hello" {
@@ -42,7 +42,7 @@ func TestBuildSearchQuery_SingleTerm(t *testing.T) {
 }
 
 func TestBuildSearchQuery_MultiTerm(t *testing.T) {
-	query, args := buildSearchQuery("Foo Bar", []string{"Foo", "Bar"}, 0, false, false)
+	query, args := buildSearchQuery("Foo Bar", []string{"Foo", "Bar"}, 0, "", false, false)
 
 	// Both phrase and terms should be lowercased.
 	if args[0] != "foo bar" {
@@ -63,12 +63,23 @@ func TestBuildSearchQuery_MultiTerm(t *testing.T) {
 }
 
 func TestBuildSearchQuery_WithNumber(t *testing.T) {
-	query, args := buildSearchQuery("MUL-42", []string{"MUL-42"}, 42, true, false)
+	query, args := buildSearchQuery("MUL-42", []string{"MUL-42"}, 42, "MUL", true, false)
 
-	_ = args
 	// Number match should be in WHERE.
 	if !strings.Contains(query, "i.number = ") {
 		t.Error("query should contain number match in WHERE clause")
+	}
+	// Identifier search must constrain by Team key with a default-team fallback
+	// so NULL-team rows (rolling-deploy window) still match, mirroring
+	// GetIssueByTeamKeyAndNumber.
+	if !strings.Contains(query, "lower(COALESCE(wt.key, dt.key)) = lower(") {
+		t.Error("identifier search should constrain by COALESCE(wt.key, dt.key)")
+	}
+	if !strings.Contains(query, "LEFT JOIN workspace_team dt ON dt.workspace_id = i.workspace_id AND dt.is_default") {
+		t.Error("identifier search should LEFT JOIN the default team for the null-team fallback")
+	}
+	if args[4] != int(42) || args[5] != "MUL" {
+		t.Errorf("expected number/team key args at positions 4/5, got %#v", args)
 	}
 	// Tier 0 rank for identifier match.
 	if !strings.Contains(query, "THEN 0") {
@@ -76,8 +87,22 @@ func TestBuildSearchQuery_WithNumber(t *testing.T) {
 	}
 }
 
+// TestBuildSearchQuery_BareNumberNoDefaultTeamJoin confirms a bare-number
+// search (no Team key) does not pull in the default-team fallback join — the
+// null-team fallback is only needed when an identifier pins a specific key.
+func TestBuildSearchQuery_BareNumberNoDefaultTeamJoin(t *testing.T) {
+	query, _ := buildSearchQuery("42", []string{"42"}, 42, "", true, false)
+
+	if strings.Contains(query, "workspace_team dt") {
+		t.Error("bare-number search should not add the default-team fallback join")
+	}
+	if !strings.Contains(query, "i.number = ") {
+		t.Error("bare-number search should still match on i.number")
+	}
+}
+
 func TestBuildSearchQuery_IncludeClosed(t *testing.T) {
-	query, _ := buildSearchQuery("test", []string{"test"}, 0, false, true)
+	query, _ := buildSearchQuery("test", []string{"test"}, 0, "", false, true)
 
 	if strings.Contains(query, "NOT IN ('done', 'cancelled')") {
 		t.Error("query should not exclude done/cancelled when includeClosed=true")
@@ -85,7 +110,7 @@ func TestBuildSearchQuery_IncludeClosed(t *testing.T) {
 }
 
 func TestBuildSearchQuery_SpecialChars(t *testing.T) {
-	query, args := buildSearchQuery("100%", []string{"100%"}, 0, false, false)
+	query, args := buildSearchQuery("100%", []string{"100%"}, 0, "", false, false)
 
 	_ = query
 	// % should be escaped in the phrase arg.
@@ -204,7 +229,7 @@ func TestExtractSnippet_CJKContent(t *testing.T) {
 // --- Ranking regression tests ---
 
 func TestBuildSearchQuery_CommentRankTiers(t *testing.T) {
-	query, _ := buildSearchQuery("test phrase", []string{"test", "phrase"}, 0, false, false)
+	query, _ := buildSearchQuery("test phrase", []string{"test", "phrase"}, 0, "", false, false)
 
 	// Comment phrase match should be tier 7
 	if !strings.Contains(query, "THEN 7") {
@@ -221,7 +246,7 @@ func TestBuildSearchQuery_CommentRankTiers(t *testing.T) {
 }
 
 func TestBuildSearchQuery_DescriptionRankTiers(t *testing.T) {
-	query, _ := buildSearchQuery("foo bar", []string{"foo", "bar"}, 0, false, false)
+	query, _ := buildSearchQuery("foo bar", []string{"foo", "bar"}, 0, "", false, false)
 
 	// Description phrase match should be tier 5
 	if !strings.Contains(query, "THEN 5") {
@@ -234,7 +259,7 @@ func TestBuildSearchQuery_DescriptionRankTiers(t *testing.T) {
 }
 
 func TestBuildSearchQuery_SingleTermNoAllTermTiers(t *testing.T) {
-	query, _ := buildSearchQuery("html", []string{"html"}, 0, false, false)
+	query, _ := buildSearchQuery("html", []string{"html"}, 0, "", false, false)
 
 	// Extract the rank CASE expression (ends with "ELSE 9 END") to avoid
 	// false matches against statusRank which also contains THEN 4/6.

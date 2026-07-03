@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigation } from "../navigation";
 import {
@@ -39,6 +39,7 @@ import { ContentEditor, type ContentEditorRef, TitleEditor, useFileDropZone, Fil
 import { StatusIcon, StatusPicker, PriorityPicker, StagePicker, AssigneePicker, StartDatePicker, DueDatePicker, LabelPicker } from "../issues/components";
 import { maxSiblingStage } from "../issues/components/pickers/stage-picker";
 import { ProjectPicker } from "../projects/components/project-picker";
+import { TeamPicker } from "../teams/components/team-picker";
 import { useIssueTriggerPreview } from "../issues/hooks/use-issue-trigger-preview";
 import { useActorName } from "@multica/core/workspace/hooks";
 import { useCurrentWorkspace, useWorkspacePaths } from "@multica/core/paths";
@@ -47,6 +48,7 @@ import { useIssueDraftStore } from "@multica/core/issues/stores/draft-store";
 import { useCreateModeStore } from "@multica/core/issues/stores/create-mode-store";
 import { useQuickCreateStore } from "@multica/core/issues/stores/quick-create-store";
 import { issueDetailOptions, childIssuesOptions } from "@multica/core/issues/queries";
+import { projectListOptions } from "@multica/core/projects/queries";
 import { useCreateIssue, useUpdateIssue } from "@multica/core/issues/mutations";
 import { useAttachLabelToIssue } from "@multica/core/labels";
 import { useFileUpload } from "@multica/core/hooks/use-file-upload";
@@ -229,6 +231,9 @@ export function ManualCreatePanel({
   const [projectId, setProjectId] = useState<string | undefined>(
     (data?.project_id as string) || undefined,
   );
+  const [teamId, setTeamId] = useState<string | undefined>(
+    (data?.team_id as string) || undefined,
+  );
   const [parentIssueId, setParentIssueId] = useState<string | undefined>(
     (data?.parent_issue_id as string) || undefined,
   );
@@ -264,6 +269,27 @@ export function ManualCreatePanel({
     ...childIssuesOptions(wsId, parentIssueId ?? ""),
     enabled: !!parentIssueId,
   });
+
+  const { data: projects = [] } = useQuery(projectListOptions(wsId));
+  const selectedProject = useMemo(
+    () => projects.find((p) => p.id === projectId) ?? null,
+    [projects, projectId],
+  );
+  // A project belongs to one or more teams; an issue's team must be one of
+  // them. When a project is selected, constrain the team picker to its teams;
+  // no project selected leaves the picker unconstrained.
+  const projectTeamIds = projectId ? selectedProject?.team_ids : undefined;
+  useEffect(() => {
+    if (!projectId) return;
+    const allowed = selectedProject?.team_ids ?? [];
+    // Exactly one team: auto-select it. Otherwise drop a stale pick that the
+    // newly-chosen project doesn't include.
+    if (allowed.length === 1) {
+      setTeamId(allowed[0]);
+      return;
+    }
+    if (teamId && !allowed.includes(teamId)) setTeamId(undefined);
+  }, [projectId, selectedProject, teamId]);
 
   const draftAttachments = draft.attachments ?? [];
 
@@ -320,6 +346,7 @@ export function ManualCreatePanel({
     setDueDate(null);
     setLabelIds([]);
     setProjectId(undefined);
+    setTeamId(undefined);
     setParentIssueId(undefined);
     setStage(null);
     setChildIssues([]);
@@ -358,6 +385,7 @@ export function ManualCreatePanel({
         due_date: dueDate || undefined,
         attachment_ids: activeAttachmentIds.length > 0 ? activeAttachmentIds : undefined,
         parent_issue_id: parentIssueId,
+        team_id: teamId,
         // Stage is only meaningful for a sub-issue (relative to its siblings).
         stage: parentIssueId && stage != null ? stage : undefined,
         project_id: projectId,
@@ -551,6 +579,7 @@ export function ManualCreatePanel({
           ? { squad_id: assigneeId }
           : {}),
       ...(projectId ? { project_id: projectId } : {}),
+      ...(teamId ? { team_id: teamId } : {}),
       ...(parentIssueId ? { parent_issue_id: parentIssueId } : {}),
       ...(carryParentIdentifier ? { parent_issue_identifier: carryParentIdentifier } : {}),
     });
@@ -673,6 +702,15 @@ export function ManualCreatePanel({
                 onSelectedIdsChange={updateLabelIds}
                 triggerRender={<PillButton />}
                 align="start"
+              />
+
+              {/* Team */}
+              <TeamPicker
+                teamId={teamId ?? null}
+                onChange={(next) => setTeamId(next ?? undefined)}
+                triggerRender={<PillButton />}
+                align="start"
+                allowedTeamIds={projectTeamIds}
               />
 
               {/* Project */}

@@ -73,6 +73,10 @@ import type {
   PendingChatTasksResponse,
   SendChatMessageResponse,
   CancelTaskResponse,
+  Team,
+  CreateTeamRequest,
+  UpdateTeamRequest,
+  ListTeamsResponse,
   Project,
   CreateProjectRequest,
   UpdateProjectRequest,
@@ -140,7 +144,7 @@ import type {
 import { type Logger, noopLogger } from "../logger";
 import { createRequestId } from "../utils";
 import { getCurrentSlug } from "../platform/workspace-storage";
-import { parseWithFallback } from "./schema";
+import { parseWithFallback, parseOrWarn } from "./schema";
 import {
   AgentTemplateSchema,
   AgentTemplateSummaryListSchema,
@@ -166,6 +170,7 @@ import {
   EMPTY_CREATE_AGENT_FROM_TEMPLATE_RESPONSE,
   EMPTY_GROUPED_ISSUES_RESPONSE,
   EMPTY_LIST_ISSUES_RESPONSE,
+  EMPTY_LIST_TEAMS_RESPONSE,
   EMPTY_SEARCH_ISSUES_RESPONSE,
   EMPTY_SEARCH_PROJECTS_RESPONSE,
   EMPTY_SQUAD,
@@ -181,6 +186,8 @@ import {
   ListAutopilotsResponseSchema,
   EMPTY_LIST_AUTOPILOTS_RESPONSE,
   ListIssuesResponseSchema,
+  ListTeamsResponseSchema,
+  TeamSchema,
   ListWebhookDeliveriesResponseSchema,
   RuntimeHourlyActivityListSchema,
   RuntimeUsageByAgentListSchema,
@@ -504,6 +511,7 @@ export class ApiClient {
     if (params?.assignee_ids?.length) search.set("assignee_ids", params.assignee_ids.join(","));
     if (params?.assignee_types?.length) search.set("assignee_types", params.assignee_types.join(","));
     if (params?.creator_id) search.set("creator_id", params.creator_id);
+    if (params?.team_id) search.set("team_id", params.team_id);
     if (params?.project_id) search.set("project_id", params.project_id);
     if (params?.involves_user_id) search.set("involves_user_id", params.involves_user_id);
     if (params?.metadata && Object.keys(params.metadata).length > 0) {
@@ -534,6 +542,7 @@ export class ApiClient {
     if (params.assignee_id) search.set("assignee_id", params.assignee_id);
     if (params.assignee_ids?.length) search.set("assignee_ids", params.assignee_ids.join(","));
     if (params.creator_id) search.set("creator_id", params.creator_id);
+    if (params.team_id) search.set("team_id", params.team_id);
     if (params.project_id) search.set("project_id", params.project_id);
     if (params.involves_user_id) search.set("involves_user_id", params.involves_user_id);
     if (params.metadata && Object.keys(params.metadata).length > 0) {
@@ -605,6 +614,7 @@ export class ApiClient {
     agent_id?: string;
     squad_id?: string;
     prompt: string;
+    team_id?: string | null;
     project_id?: string | null;
     parent_issue_id?: string | null;
     attachment_ids?: string[];
@@ -1555,7 +1565,7 @@ export class ApiClient {
     return this.fetch(`/api/workspaces/${id}`);
   }
 
-  async createWorkspace(data: { name: string; slug: string; description?: string; context?: string }): Promise<Workspace> {
+  async createWorkspace(data: { name: string; slug: string; description?: string; context?: string; default_team_key?: string; issue_prefix?: string }): Promise<Workspace> {
     return this.fetch("/api/workspaces", {
       method: "POST",
       body: JSON.stringify(data),
@@ -1567,6 +1577,35 @@ export class ApiClient {
       method: "PATCH",
       body: JSON.stringify(data),
     });
+  }
+
+  // Teams
+  async listTeams(): Promise<ListTeamsResponse> {
+    const raw = await this.fetch<unknown>("/api/teams");
+    return parseWithFallback(raw, ListTeamsResponseSchema, EMPTY_LIST_TEAMS_RESPONSE, {
+      endpoint: "GET /api/teams",
+    });
+  }
+
+  async createTeam(data: CreateTeamRequest): Promise<Team> {
+    const raw = await this.fetch<unknown>("/api/teams", {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+    return parseOrWarn(raw, TeamSchema, { endpoint: "POST /api/teams" });
+  }
+
+  async updateTeam(id: string, data: UpdateTeamRequest): Promise<Team> {
+    const raw = await this.fetch<unknown>(`/api/teams/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    });
+    return parseOrWarn(raw, TeamSchema, { endpoint: "PATCH /api/teams/:id" });
+  }
+
+  async archiveTeam(id: string): Promise<Team> {
+    const raw = await this.fetch<unknown>(`/api/teams/${id}`, { method: "DELETE" });
+    return parseOrWarn(raw, TeamSchema, { endpoint: "DELETE /api/teams/:id" });
   }
 
   // Members
@@ -1893,9 +1932,10 @@ export class ApiClient {
   }
 
   // Projects
-  async listProjects(params?: { status?: string }): Promise<ListProjectsResponse> {
+  async listProjects(params?: { status?: string; team_id?: string }): Promise<ListProjectsResponse> {
     const search = new URLSearchParams();
     if (params?.status) search.set("status", params.status);
+    if (params?.team_id) search.set("team_id", params.team_id);
     return this.fetch(`/api/projects?${search}`);
   }
 
@@ -2086,9 +2126,10 @@ export class ApiClient {
   }
 
   // Autopilots
-  async listAutopilots(params?: { status?: string }): Promise<ListAutopilotsResponse> {
+  async listAutopilots(params?: { status?: string; team_id?: string }): Promise<ListAutopilotsResponse> {
     const search = new URLSearchParams();
     if (params?.status) search.set("status", params.status);
+    if (params?.team_id) search.set("team_id", params.team_id);
     const raw = await this.fetch<unknown>(`/api/autopilots?${search}`);
     return parseWithFallback(
       raw,
