@@ -87,6 +87,16 @@ Cursor 에디터에 대응하는 CLI입니다. **세션 재개가 동작합니�
 | 설치 | [opencode.ai](https://opencode.ai/)의 공식 가이드 또는 GitHub 저장소 [github.com/sst/opencode](https://github.com/sst/opencode)를 따르세요. 일반적인 방법은 설치 스크립트 또는 npm 패키지입니다. |
 | 인증 | OpenCode의 문서에 따라 모델 제공자(Anthropic, OpenAI 등)를 구성하세요. |
 
+### DevEco Code (Huawei)
+
+**DevEco Code**는 Huawei의 HarmonyOS 개발용 독립 코딩 에이전트로, OpenCode 엔진을 기반으로 구축되었습니다. 자체 모델 카탈로그와 Huawei 계정 인증을 갖추고 있습니다. Multica는 `deveco run --format json`으로 구동하며, 모델은 `deveco models`에서 동적으로 탐색됩니다(내장 `deveco/GLM-5.1`). MCP 서버는 DevEco 네이티브 설정(`DEVECO_CONFIG_CONTENT`)으로 진행합니다. Multica 측 `mcp_config` 연동은 개발 중입니다.
+
+| | |
+|---|---|
+| 데몬이 찾는 이름 | `deveco` |
+| 설치 | 프로젝트 [gitcode.com/openharmony-sig/deveco-code](https://gitcode.com/openharmony-sig/deveco-code)를 참조하세요. 일반적으로 npm 패키지 `@deveco/deveco-code`로 설치합니다. |
+| 인증 | `deveco auth login`을 한 번 실행해 Huawei 계정 OAuth 로그인을 완료하세요(토큰은 `~/.config/deveco/`에 저장됩니다). |
+
 ### Kiro CLI (Amazon)
 
 ACP-over-stdio 전송 방식입니다. 세션 재개는 ACP `session/load`를 통해 작동하며, MCP 구성은 ACP `mcpServers`로 전달되고, 스킬은 `.kiro/skills/`로 복사됩니다.

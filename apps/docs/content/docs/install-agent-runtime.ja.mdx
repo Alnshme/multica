@@ -87,6 +87,16 @@ Cursor エディタに対応する CLI です。**セッション再開は動作
 | インストール | [opencode.ai](https://opencode.ai/) の公式ガイド、または GitHub リポジトリ [github.com/sst/opencode](https://github.com/sst/opencode) に従ってください。一般的な方法はインストールスクリプトまたは npm パッケージです。 |
 | 認証 | OpenCode のドキュメントに従ってモデルプロバイダー（Anthropic、OpenAI など）を構成してください。 |
 
+### DevEco Code (Huawei)
+
+**DevEco Code** は Huawei の HarmonyOS 開発向け独立コーディングエージェントで、OpenCode エンジンをベースに構築されています。独自のモデルカタログと Huawei アカウント認証を備えます。Multica は `deveco run --format json` で駆動し、モデルは `deveco models` から動的に探索されます（内蔵 `deveco/GLM-5.1`）。MCP サーバーは DevEco ネイティブ設定（`DEVECO_CONFIG_CONTENT`）で行います。Multica 側の `mcp_config` 連携は開発中です。
+
+| | |
+|---|---|
+| デーモンが探す名前 | `deveco` |
+| インストール | プロジェクト [gitcode.com/openharmony-sig/deveco-code](https://gitcode.com/openharmony-sig/deveco-code) を参照してください。通常は npm パッケージ `@deveco/deveco-code` でインストールします。 |
+| 認証 | `deveco auth login` を一度実行し、Huawei アカウントの OAuth ログインを完了してください（トークンは `~/.config/deveco/` に保存されます）。 |
+
 ### Kiro CLI (Amazon)
 
 ACP-over-stdio のトランスポートです。セッション再開は ACP `session/load` を通じて動作し、スキルは `.kiro/skills/` にコピーされます。
