@@ -102,6 +102,16 @@ type ChatDonePayload struct {
 	CreatedAt     string `json:"created_at,omitempty"`
 }
 
+// QuickCreateDonePayload is broadcast when a chat-originated quick-create task
+// finishes (success or failure). Content is the ready-to-post reply text; the
+// channel outbound (DingTalk today) delivers it into the conversation the
+// /issue command came from.
+type QuickCreateDonePayload struct {
+	ChatSessionID string `json:"chat_session_id"`
+	TaskID        string `json:"task_id,omitempty"`
+	Content       string `json:"content,omitempty"`
+}
+
 // ChatSessionReadPayload is broadcast when the creator marks a session as read.
 // Fires to other devices so their unread counts stay in sync.
 type ChatSessionReadPayload struct {

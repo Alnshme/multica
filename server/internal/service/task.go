@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +54,9 @@ type TaskService struct {
 	// exactly as before. Wired in router.go after composiointeg.NewService
 	// succeeds; the concrete type is *composio.Service.
 	Composio ComposioOverlayBuilder
+	// AppURL is the web-app base URL used to build issue links posted back
+	// into channel conversations. Optional; empty omits the link.
+	AppURL string
 
 	analyticsContextMu    sync.Mutex
 	analyticsContextCache map[string]analytics.TaskContext
@@ -108,11 +112,7 @@ func truncateForSummary(s string, maxRunes int) string {
 			b.WriteRune(r)
 		}
 	}
-	rs := []rune(strings.TrimSpace(b.String()))
-	if len(rs) <= maxRunes {
-		return string(rs)
-	}
-	return string(rs[:maxRunes]) + "…"
+	return truncateRunes(strings.TrimSpace(b.String()), maxRunes)
 }
 
 const (
@@ -869,10 +869,55 @@ type QuickCreateContext struct {
 	// pass `--parent <uuid>` so the sub-issue relationship is preserved
 	// across the manual→agent mode flip.
 	ParentIssueID string `json:"parent_issue_id,omitempty"`
+	// ChatSessionID is set when the quick-create was raised from a channel
+	// conversation (/issue in DingTalk chat). The completion path uses it to
+	// post the result back into that conversation's transcript and to publish
+	// EventQuickCreateDone for the channel outbound. Empty for web quick-create.
+	ChatSessionID string `json:"chat_session_id,omitempty"`
 }
 
 // QuickCreateContextType marks a task as a quick-create job.
 const QuickCreateContextType = "quick_create"
+
+// quickCreateEnqueueInput carries every field a quick-create context can hold.
+// Both enqueue entry points (web modal / channel chat) funnel through it.
+type quickCreateEnqueueInput struct {
+	WorkspaceID   pgtype.UUID
+	RequesterID   pgtype.UUID
+	SquadID       pgtype.UUID
+	ProjectID     pgtype.UUID
+	ParentIssueID pgtype.UUID
+	ChatSessionID pgtype.UUID
+	Prompt        string
+	AttachmentIDs []pgtype.UUID
+}
+
+func buildQuickCreateContext(in quickCreateEnqueueInput) QuickCreateContext {
+	payload := QuickCreateContext{
+		Type:        QuickCreateContextType,
+		Prompt:      in.Prompt,
+		RequesterID: util.UUIDToString(in.RequesterID),
+		WorkspaceID: util.UUIDToString(in.WorkspaceID),
+	}
+	if in.ProjectID.Valid {
+		payload.ProjectID = util.UUIDToString(in.ProjectID)
+	}
+	if in.SquadID.Valid {
+		payload.SquadID = util.UUIDToString(in.SquadID)
+	}
+	if in.ParentIssueID.Valid {
+		payload.ParentIssueID = util.UUIDToString(in.ParentIssueID)
+	}
+	if in.ChatSessionID.Valid {
+		payload.ChatSessionID = util.UUIDToString(in.ChatSessionID)
+	}
+	for _, id := range in.AttachmentIDs {
+		if id.Valid {
+			payload.AttachmentIDs = append(payload.AttachmentIDs, util.UUIDToString(id))
+		}
+	}
+	return payload
+}
 
 // EnqueueQuickCreateTask creates a queued task that has no issue / chat /
 // autopilot link — the user's natural-language prompt is stored in the
@@ -894,6 +939,34 @@ const QuickCreateContextType = "quick_create"
 // open the modal from "Add sub issue"). The handler is responsible for
 // validating it belongs to the same workspace before passing it in.
 func (s *TaskService) EnqueueQuickCreateTask(ctx context.Context, workspaceID, requesterID pgtype.UUID, agentID, squadID pgtype.UUID, prompt string, projectID, parentIssueID pgtype.UUID, attachmentIDs []pgtype.UUID) (db.AgentTaskQueue, error) {
+	return s.enqueueQuickCreate(ctx, agentID, quickCreateEnqueueInput{
+		WorkspaceID:   workspaceID,
+		RequesterID:   requesterID,
+		SquadID:       squadID,
+		ProjectID:     projectID,
+		ParentIssueID: parentIssueID,
+		Prompt:        prompt,
+		AttachmentIDs: attachmentIDs,
+	})
+}
+
+// EnqueueQuickCreateChatTask is the channel-chat variant of
+// EnqueueQuickCreateTask: same background quick-create job, bound to the
+// originating chat session so the completion is posted back into the
+// conversation. attachmentIDs carry inbound-media attachments (e.g. images
+// from a DingTalk /issue turn) onto the created issue. Satisfies
+// engine.QuickCreator.
+func (s *TaskService) EnqueueQuickCreateChatTask(ctx context.Context, workspaceID, requesterID, agentID pgtype.UUID, prompt string, chatSessionID pgtype.UUID, attachmentIDs []pgtype.UUID) (db.AgentTaskQueue, error) {
+	return s.enqueueQuickCreate(ctx, agentID, quickCreateEnqueueInput{
+		WorkspaceID:   workspaceID,
+		RequesterID:   requesterID,
+		ChatSessionID: chatSessionID,
+		Prompt:        prompt,
+		AttachmentIDs: attachmentIDs,
+	})
+}
+
+func (s *TaskService) enqueueQuickCreate(ctx context.Context, agentID pgtype.UUID, in quickCreateEnqueueInput) (db.AgentTaskQueue, error) {
 	agent, err := s.Queries.GetAgent(ctx, agentID)
 	if err != nil {
 		return db.AgentTaskQueue{}, fmt.Errorf("load agent: %w", err)
@@ -905,41 +978,19 @@ func (s *TaskService) EnqueueQuickCreateTask(ctx context.Context, workspaceID, r
 		return db.AgentTaskQueue{}, fmt.Errorf("agent has no runtime")
 	}
 
-	payload := QuickCreateContext{
-		Type:        QuickCreateContextType,
-		Prompt:      prompt,
-		RequesterID: util.UUIDToString(requesterID),
-		WorkspaceID: util.UUIDToString(workspaceID),
-	}
-	if projectID.Valid {
-		payload.ProjectID = util.UUIDToString(projectID)
-	}
-	if squadID.Valid {
-		payload.SquadID = util.UUIDToString(squadID)
-	}
-	if parentIssueID.Valid {
-		payload.ParentIssueID = util.UUIDToString(parentIssueID)
-	}
-	if len(attachmentIDs) > 0 {
-		payload.AttachmentIDs = make([]string, 0, len(attachmentIDs))
-		for _, id := range attachmentIDs {
-			if id.Valid {
-				payload.AttachmentIDs = append(payload.AttachmentIDs, util.UUIDToString(id))
-			}
-		}
-	}
+	payload := buildQuickCreateContext(in)
 	contextJSON, err := json.Marshal(payload)
 	if err != nil {
 		return db.AgentTaskQueue{}, fmt.Errorf("marshal quick-create context: %w", err)
 	}
 
-	runtimeMCPOverlay := s.buildRuntimeMCPOverlay(ctx, requesterID, agent)
+	runtimeMCPOverlay := s.buildRuntimeMCPOverlay(ctx, in.RequesterID, agent)
 	task, err := s.Queries.CreateQuickCreateTask(ctx, db.CreateQuickCreateTaskParams{
 		AgentID:              agentID,
 		RuntimeID:            agent.RuntimeID,
 		Priority:             priorityToInt("high"),
 		Context:              contextJSON,
-		OriginatorUserID:     requesterID,
+		OriginatorUserID:     in.RequesterID,
 		RuntimeMcpOverlay:    runtimeMCPOverlay.Overlay,
 		RuntimeConnectedApps: runtimeMCPOverlay.ConnectedApps,
 	})
@@ -951,10 +1002,11 @@ func (s *TaskService) EnqueueQuickCreateTask(ctx context.Context, workspaceID, r
 		"task_id", util.UUIDToString(task.ID),
 		"agent_id", util.UUIDToString(agentID),
 		"squad_id", payload.SquadID,
-		"requester_id", util.UUIDToString(requesterID),
-		"workspace_id", util.UUIDToString(workspaceID),
+		"requester_id", payload.RequesterID,
+		"workspace_id", payload.WorkspaceID,
 		"project_id", payload.ProjectID,
 		"parent_issue_id", payload.ParentIssueID,
+		"chat_session_id", payload.ChatSessionID,
 	)
 	// Match every other Enqueue* path: kick the daemon WS so the task
 	// gets claimed promptly instead of waiting for the next 30 s poll
@@ -2801,6 +2853,81 @@ func (s *TaskService) parseQuickCreateContext(task db.AgentTaskQueue) (QuickCrea
 	return qc, true
 }
 
+// quickCreateReplySummaryLimit caps the issue-description summary posted back
+// into the conversation (rune count; DingTalk markdown payloads have tight
+// size budgets and long analyses belong on the issue page).
+const quickCreateReplySummaryLimit = 1000
+
+// quickCreateChatFailedText is the conversation-facing failure notice.
+const quickCreateChatFailedText = "⚠️ I couldn't create the issue from your /issue request. Please try again."
+
+// truncateRunes shortens s to limit runes with a trailing `…` when truncated.
+// Shared rune-truncation core; truncateForSummary layers whitespace folding on top.
+func truncateRunes(s string, limit int) string {
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	return string(runes[:limit]) + "…"
+}
+
+func buildQuickCreateDoneReply(identifier, title, description, link string) string {
+	var b strings.Builder
+	b.WriteString("✅ " + identifier)
+	if title != "" {
+		b.WriteString(" — " + title)
+	}
+	if summary := strings.TrimSpace(description); summary != "" {
+		b.WriteString("\n\n" + truncateRunes(summary, quickCreateReplySummaryLimit))
+	}
+	if link != "" {
+		b.WriteString("\n\n" + link)
+	}
+	return b.String()
+}
+
+// postQuickCreateChatReply appends the quick-create outcome to the originating
+// chat session's transcript and publishes EventQuickCreateDone for the channel
+// outbound. No-op for web quick-creates (no ChatSessionID). Best-effort like
+// the rest of the notify path: failures log, the inbox notification stands.
+func (s *TaskService) postQuickCreateChatReply(ctx context.Context, task db.AgentTaskQueue, qc QuickCreateContext, content string) {
+	if qc.ChatSessionID == "" || content == "" {
+		return
+	}
+	sessionID, err := util.ParseUUID(qc.ChatSessionID)
+	if err != nil || !sessionID.Valid {
+		return
+	}
+	// Same shape as the chat-completion write: TaskID links the row to the
+	// quick-create task for Activity rendering, and the unread stamp keeps the
+	// web/mobile session list's badge behavior consistent with normal replies.
+	if _, err := s.Queries.CreateChatMessage(ctx, db.CreateChatMessageParams{
+		ChatSessionID: sessionID,
+		Role:          "assistant",
+		Content:       content,
+		TaskID:        task.ID,
+		ElapsedMs:     computeChatElapsedMs(task),
+	}); err != nil {
+		slog.Warn("quick-create chat reply: transcript append failed",
+			"task_id", util.UUIDToString(task.ID), "error", err)
+	} else if err := s.Queries.SetUnreadSinceIfNull(ctx, sessionID); err != nil {
+		slog.Warn("quick-create chat reply: set unread_since failed",
+			"chat_session_id", qc.ChatSessionID, "error", err)
+	}
+	s.Bus.Publish(events.Event{
+		Type:          protocol.EventQuickCreateDone,
+		WorkspaceID:   qc.WorkspaceID,
+		ActorType:     "agent",
+		ActorID:       util.UUIDToString(task.AgentID),
+		ChatSessionID: qc.ChatSessionID,
+		Payload: protocol.QuickCreateDonePayload{
+			ChatSessionID: qc.ChatSessionID,
+			TaskID:        util.UUIDToString(task.ID),
+			Content:       content,
+		},
+	})
+}
+
 // notifyQuickCreateCompleted writes a success inbox notification to the
 // requester pointing at the issue the agent just created. The issue is
 // stamped with origin_type=quick_create + origin_id=<task_id> by the
@@ -2884,8 +3011,17 @@ func (s *TaskService) notifyQuickCreateCompleted(ctx context.Context, task db.Ag
 			},
 		})
 	}
-	prefix := s.getIssuePrefix(workspaceID)
-	identifier := fmt.Sprintf("%s-%d", prefix, issue.Number)
+	var slug, prefix string
+	if ws, werr := s.Queries.GetWorkspace(ctx, workspaceID); werr == nil {
+		slug, prefix = ws.Slug, ws.IssuePrefix
+	}
+	// Fall back to "#<number>" when the workspace lookup fails so a degraded
+	// prefix never posts a malformed "-<number>" identifier into the inbox or
+	// conversation. Matches the engine/lark/slack convention.
+	identifier := fmt.Sprintf("#%d", issue.Number)
+	if prefix != "" {
+		identifier = fmt.Sprintf("%s-%d", prefix, issue.Number)
+	}
 	details, _ := json.Marshal(map[string]any{
 		"task_id":         util.UUIDToString(task.ID),
 		"agent_id":        util.UUIDToString(task.AgentID),
@@ -2907,10 +3043,18 @@ func (s *TaskService) notifyQuickCreateCompleted(ctx context.Context, task db.Ag
 		Details:       details,
 	})
 	if err != nil {
+		// Best-effort: the chat reply below must still go out — the inbox and
+		// the conversation notification are independent channels.
 		slog.Error("quick-create completion: inbox write failed", "task_id", util.UUIDToString(task.ID), "error", err)
-		return
+	} else {
+		s.publishQuickCreateInbox(item, qc.WorkspaceID, util.UUIDToString(task.AgentID), issue.Status)
 	}
-	s.publishQuickCreateInbox(item, qc.WorkspaceID, util.UUIDToString(task.AgentID), issue.Status)
+
+	link := ""
+	if s.AppURL != "" && slug != "" {
+		link = strings.TrimRight(s.AppURL, "/") + "/" + url.PathEscape(slug) + "/issues/" + url.PathEscape(identifier)
+	}
+	s.postQuickCreateChatReply(ctx, task, qc, buildQuickCreateDoneReply(identifier, issue.Title, issue.Description.String, link))
 }
 
 // notifyQuickCreateFailed writes a failure inbox notification carrying the
@@ -2949,10 +3093,27 @@ func (s *TaskService) notifyQuickCreateFailed(ctx context.Context, task db.Agent
 		Details:       details,
 	})
 	if err != nil {
+		// Best-effort: the chat reply below must still go out — the inbox and
+		// the conversation notification are independent channels.
 		slog.Error("quick-create failure: inbox write failed", "task_id", util.UUIDToString(task.ID), "error", err)
-		return
+	} else {
+		s.publishQuickCreateInbox(item, qc.WorkspaceID, util.UUIDToString(task.AgentID), "")
 	}
-	s.publishQuickCreateInbox(item, qc.WorkspaceID, util.UUIDToString(task.AgentID), "")
+
+	s.postQuickCreateChatReply(ctx, task, qc, buildQuickCreateFailedReply(qc.Prompt))
+}
+
+// buildQuickCreateFailedReply renders the conversation-facing failure notice,
+// quoting the original prompt so the user can retry without retyping. Every
+// prompt line gets the blockquote prefix — a single "> " would leave the tail
+// of a multiline prompt rendering as plain paragraphs.
+func buildQuickCreateFailedReply(prompt string) string {
+	reply := quickCreateChatFailedText
+	if p := strings.TrimSpace(prompt); p != "" {
+		quoted := strings.ReplaceAll(truncateRunes(p, quickCreateReplySummaryLimit), "\n", "\n> ")
+		reply += "\n\n> " + quoted
+	}
+	return reply
 }
 
 // publishQuickCreateInbox emits the WS event so the requester's inbox list
