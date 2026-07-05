@@ -28,9 +28,12 @@ var (
 	// ErrInstallationNotFound surfaces "no row matches in this workspace".
 	ErrInstallationNotFound = errors.New("dingtalk installation not found")
 	// ErrAppOwnedByAnotherAgent is returned when the pasted DingTalk robot is
-	// already connected to a different agent. A DingTalk robot is one bot
-	// identity and maps to one agent, so reusing it requires the owner to
-	// disconnect it first.
+	// already connected to a LIVE agent. A DingTalk robot is one bot identity and
+	// maps to one agent, so reusing it requires the owner to disconnect it first.
+	// "Live" is anything ReclaimDeadAppID refuses: an active installation on a
+	// present agent (archived or not). A DEAD prior binding — orphaned
+	// (workspace/agent deleted) or REVOKED in any workspace — is reclaimed so the
+	// robot can move to the new agent.
 	ErrAppOwnedByAnotherAgent = errors.New("dingtalk: this DingTalk robot is already connected to another agent")
 )
 
@@ -42,7 +45,9 @@ type installQueries interface {
 	UpsertChannelInstallation(ctx context.Context, arg db.UpsertChannelInstallationParams) (db.ChannelInstallation, error)
 	ListChannelInstallationsByWorkspace(ctx context.Context, arg db.ListChannelInstallationsByWorkspaceParams) ([]db.ChannelInstallation, error)
 	GetChannelInstallationInWorkspace(ctx context.Context, arg db.GetChannelInstallationInWorkspaceParams) (db.ChannelInstallation, error)
+	GetChannelInstallationReclaimByAppID(ctx context.Context, arg db.GetChannelInstallationReclaimByAppIDParams) (db.GetChannelInstallationReclaimByAppIDRow, error)
 	SetChannelInstallationStatus(ctx context.Context, arg db.SetChannelInstallationStatusParams) error
+	DeleteChannelInstallation(ctx context.Context, id pgtype.UUID) error
 }
 
 // dbInstallQueries adapts *db.Queries to installQueries — the generated WithTx
@@ -107,11 +112,13 @@ func newInstallService(q installQueries, tx engine.TxStarter, box *secretbox.Box
 
 // installPersist carries the resolved fields persistInstall writes. configJSON
 // holds the AppKey (config->>'app_id') used for inbound routing; the ROW itself
-// is keyed by (workspace, agent) — one bot per agent.
+// is keyed by (workspace, agent) — one bot per agent. appID mirrors that routing
+// key so the reclaim probe can look the robot up without re-parsing configJSON.
 type installPersist struct {
 	wsID        pgtype.UUID
 	agentID     pgtype.UUID
 	installerID pgtype.UUID
+	appID       string
 	configJSON  []byte
 }
 
@@ -125,7 +132,12 @@ const pgUniqueViolation = "23505"
 //
 // The (channel_type, app_id) routing index is the only OTHER unique constraint.
 // It is NOT this upsert's conflict target, so binding the robot to a DIFFERENT
-// agent trips it; the unique violation maps to ErrAppOwnedByAnotherAgent.
+// agent would trip it. Before upserting we therefore reclaim a DEAD prior binding
+// (see ReclaimDeadAppID) so the robot can move to the new agent; a LIVE owner —
+// an active installation on a present agent — is refused with
+// ErrAppOwnedByAnotherAgent. The reclaim runs in the SAME
+// tx and BEFORE the upsert on purpose: a failed statement aborts a pgx tx, so we
+// must not let the unique violation fire and then try to recover after it.
 func (s *InstallService) persistInstall(ctx context.Context, p installPersist) (db.ChannelInstallation, error) {
 	tx, err := s.tx.Begin(ctx)
 	if err != nil {
@@ -133,6 +145,13 @@ func (s *InstallService) persistInstall(ctx context.Context, p installPersist) (
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	qtx := s.q.WithTx(tx)
+
+	if err := engine.ReclaimDeadAppID(ctx, qtx, string(TypeDingTalk), p.appID, p.wsID, p.agentID); err != nil {
+		if errors.Is(err, engine.ErrAppOwnedByLiveAgent) {
+			return db.ChannelInstallation{}, ErrAppOwnedByAnotherAgent
+		}
+		return db.ChannelInstallation{}, err
+	}
 
 	inst, err := qtx.UpsertChannelInstallation(ctx, db.UpsertChannelInstallationParams{
 		WorkspaceID:     p.wsID,
@@ -144,8 +163,8 @@ func (s *InstallService) persistInstall(ctx context.Context, p installPersist) (
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == pgUniqueViolation {
-			// The (channel_type, app_id) routing index: the robot is already bound
-			// to another agent.
+			// A LIVE owner raced in between the reclaim probe and this upsert; the
+			// routing index remains the ultimate guard, so treat it as a conflict.
 			return db.ChannelInstallation{}, ErrAppOwnedByAnotherAgent
 		}
 		return db.ChannelInstallation{}, fmt.Errorf("upsert dingtalk installation: %w", err)

@@ -468,7 +468,7 @@
     "disconnect": "연결 해제",
     "disconnecting": "연결 해제 중…",
     "disconnect_confirm_title": "이 DingTalk 봇을 연결 해제할까요?",
-    "disconnect_confirm_description": "봇이 이 워크스페이스의 DingTalk 메시지를 더 이상 받지 않습니다. 설치 기록은 감사를 위해 보관되며, 같은 에이전트에서 다시 설치할 수 있어요.",
+    "disconnect_confirm_description": "봇이 이 워크스페이스의 DingTalk 메시지를 더 이상 받지 않습니다. 설치 기록은 감사를 위해 보관되며, 나중에 봇을 다시 연결할 수 있어요.",
     "disconnect_confirm_cancel": "취소",
     "toast_disconnected": "DingTalk 봇을 연결 해제했어요",
     "toast_disconnect_failed": "연결 해제에 실패했어요",

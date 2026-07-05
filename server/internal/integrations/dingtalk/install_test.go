@@ -40,16 +40,39 @@ type fakeInstallQueries struct {
 	// returns it (an UPDATE) so a reconnect reuses the same row id.
 	existing *db.ChannelInstallation
 	// appIDTaken makes UpsertChannelInstallation report a unique-constraint
-	// violation on the (channel_type, app_id) routing index — i.e. the robot is
-	// already bound to another agent.
-	appIDTaken   bool
-	upsertParams db.UpsertChannelInstallationParams
-	upsertCalled bool
-	rowID        pgtype.UUID
+	// violation on the (channel_type, app_id) routing index — i.e. a LIVE owner
+	// raced in after the reclaim probe.
+	appIDTaken bool
+	// reclaimOwner, when set, is the current owner of the robot's app_id returned
+	// by GetChannelInstallationReclaimByAppID; nil returns pgx.ErrNoRows (free).
+	reclaimOwner  *db.GetChannelInstallationReclaimByAppIDRow
+	reclaimCalled bool
+	deletedID     pgtype.UUID
+	deleteCalled  bool
+	upsertParams  db.UpsertChannelInstallationParams
+	upsertCalled  bool
+	rowID         pgtype.UUID
 }
 
 // WithTx returns the same fake — the fake tx is a no-op token.
 func (f *fakeInstallQueries) WithTx(_ pgx.Tx) installQueries { return f }
+
+func (f *fakeInstallQueries) GetChannelInstallationReclaimByAppID(_ context.Context, _ db.GetChannelInstallationReclaimByAppIDParams) (db.GetChannelInstallationReclaimByAppIDRow, error) {
+	f.reclaimCalled = true
+	if f.reclaimOwner == nil {
+		return db.GetChannelInstallationReclaimByAppIDRow{}, pgx.ErrNoRows
+	}
+	return *f.reclaimOwner, nil
+}
+
+func (f *fakeInstallQueries) DeleteChannelInstallation(_ context.Context, id pgtype.UUID) error {
+	f.deleteCalled = true
+	f.deletedID = id
+	// A reclaimed dead row frees the routing key, so a later upsert no longer
+	// collides.
+	f.appIDTaken = false
+	return nil
+}
 
 func (f *fakeInstallQueries) UpsertChannelInstallation(_ context.Context, arg db.UpsertChannelInstallationParams) (db.ChannelInstallation, error) {
 	f.upsertCalled = true

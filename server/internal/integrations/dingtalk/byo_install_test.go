@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
+
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 // dingtalkMockServer stubs the single Open-API call RegisterBYO makes:
@@ -135,12 +137,142 @@ func TestRegisterBYO_AccessTokenFailure(t *testing.T) {
 	}
 }
 
-// The (channel_type, app_id) routing unique index guards against binding the
-// same robot to a second agent: its unique violation must map to
-// ErrAppOwnedByAnotherAgent (HTTP 409), not surface as an opaque 500.
-func TestRegisterBYO_AppOwnedByAnotherAgent_MappedToConflict(t *testing.T) {
+// reclaimOwnerRow builds a GetChannelInstallationReclaimByAppIDRow for the robot's
+// current app_id owner, so tests can drive each reclaim branch.
+func reclaimOwnerRow(t *testing.T, ws, agent, status string, exists bool) *db.GetChannelInstallationReclaimByAppIDRow {
+	t.Helper()
+	return &db.GetChannelInstallationReclaimByAppIDRow{
+		ID:          mustUUID(t, "99999999-9999-9999-9999-999999999999"),
+		WorkspaceID: mustUUID(t, ws),
+		AgentID:     mustUUID(t, agent),
+		Status:      status,
+		AgentExists: exists,
+	}
+}
+
+func TestRegisterBYO_AppOwnedByLiveAgent_Rejected(t *testing.T) {
 	srv := dingtalkMockServer(t, true)
 	defer srv.Close()
+	// The pasted robot is already connected to a LIVE agent (present agent,
+	// active installation — archived or not) — a genuine conflict. Refuse, don't
+	// steal it.
+	q := &fakeInstallQueries{
+		rowID: mustUUID(t, "44444444-4444-4444-4444-444444444444"),
+		reclaimOwner: reclaimOwnerRow(t,
+			"55555555-5555-5555-5555-555555555555",
+			"66666666-6666-6666-6666-666666666666",
+			"active", true),
+	}
+	svc := newTestInstallService(t, q)
+	svc.apiBase = srv.URL
+
+	if _, err := svc.RegisterBYO(context.Background(), byoParams(
+		"11111111-1111-1111-1111-111111111111",
+		"22222222-2222-2222-2222-222222222222",
+	)); err != ErrAppOwnedByAnotherAgent {
+		t.Fatalf("app owned by live agent = %v, want ErrAppOwnedByAnotherAgent", err)
+	}
+	if q.deleteCalled {
+		t.Error("a live owner must never be deleted/reclaimed")
+	}
+	if q.upsertCalled {
+		t.Error("a live owner conflict must be refused before the upsert")
+	}
+}
+
+// A DEAD prior binding — orphaned (deleted workspace/agent), or a REVOKED
+// binding in ANY workspace — is reclaimed so the robot can move to the new
+// agent. An archived agent with an active installation is NOT dead (see
+// TestRegisterBYO_AppOwnedByLiveAgent_Rejected) and is refused as LIVE.
+func TestRegisterBYO_ReclaimsDeadBinding(t *testing.T) {
+	deadOwners := map[string]*db.GetChannelInstallationReclaimByAppIDRow{
+		"installation revoked in same workspace": reclaimOwnerRow(t,
+			"11111111-1111-1111-1111-111111111111", // same workspace as byoParams
+			"88888888-8888-8888-8888-888888888888",
+			"revoked", true),
+		"installation revoked in another workspace": reclaimOwnerRow(t,
+			"55555555-5555-5555-5555-555555555555", // a DIFFERENT workspace
+			"66666666-6666-6666-6666-666666666666",
+			"revoked", true),
+		"orphaned by deleted workspace/agent": reclaimOwnerRow(t,
+			"77777777-7777-7777-7777-777777777777", // deleted workspace
+			"88888888-8888-8888-8888-888888888888",
+			"active", false), // agent row gone
+	}
+	for name, owner := range deadOwners {
+		t.Run(name, func(t *testing.T) {
+			srv := dingtalkMockServer(t, true)
+			defer srv.Close()
+			q := &fakeInstallQueries{
+				rowID:        mustUUID(t, "44444444-4444-4444-4444-444444444444"),
+				appIDTaken:   true, // routing key is taken until the dead row is deleted
+				reclaimOwner: owner,
+			}
+			svc := newTestInstallService(t, q)
+			svc.apiBase = srv.URL
+
+			row, err := svc.RegisterBYO(context.Background(), byoParams(
+				"11111111-1111-1111-1111-111111111111",
+				"22222222-2222-2222-2222-222222222222",
+			))
+			if err != nil {
+				t.Fatalf("RegisterBYO after reclaim: %v", err)
+			}
+			if !q.deleteCalled || q.deletedID != owner.ID {
+				t.Fatalf("dead binding not reclaimed: deleteCalled=%v deletedID=%v", q.deleteCalled, q.deletedID)
+			}
+			if !q.upsertCalled {
+				t.Error("upsert must run after reclaiming the dead binding")
+			}
+			if row.ID != q.rowID {
+				t.Errorf("row id = %v, want %v", row.ID, q.rowID)
+			}
+		})
+	}
+}
+
+// Re-connecting the SAME (workspace, agent) is an in-place update, never a
+// reclaim — the same-target check precedes the dead/live decision, so an
+// archived agent can still re-connect its own robot.
+func TestRegisterBYO_SameAgentReconnect_NotReclaimed(t *testing.T) {
+	srv := dingtalkMockServer(t, true)
+	defer srv.Close()
+	existing := &db.ChannelInstallation{ID: mustUUID(t, "44444444-4444-4444-4444-444444444444")}
+	q := &fakeInstallQueries{
+		existing: existing,
+		reclaimOwner: reclaimOwnerRow(t,
+			"11111111-1111-1111-1111-111111111111", // same workspace
+			"22222222-2222-2222-2222-222222222222", // same agent as byoParams
+			"active", true),
+	}
+	svc := newTestInstallService(t, q)
+	svc.apiBase = srv.URL
+
+	row, err := svc.RegisterBYO(context.Background(), byoParams(
+		"11111111-1111-1111-1111-111111111111",
+		"22222222-2222-2222-2222-222222222222",
+	))
+	if err != nil {
+		t.Fatalf("RegisterBYO same-agent reconnect: %v", err)
+	}
+	if q.deleteCalled {
+		t.Error("same-agent reconnect must not delete its own row")
+	}
+	if row.ID != existing.ID {
+		t.Errorf("reconnect row id = %v, want in-place %v", row.ID, existing.ID)
+	}
+}
+
+// A LIVE owner can race in between the reclaim probe (which sees the app_id as
+// free) and the upsert, so the (channel_type, app_id) routing index is the
+// last-resort guard: its unique violation must map to ErrAppOwnedByAnotherAgent
+// (HTTP 409), not surface as an opaque 500.
+func TestRegisterBYO_UpsertRace_MappedToConflict(t *testing.T) {
+	srv := dingtalkMockServer(t, true)
+	defer srv.Close()
+	// reclaimOwner nil => the probe reports the app_id free (no dead row to
+	// reclaim), but appIDTaken makes the upsert trip the routing unique index,
+	// mimicking a concurrent registrant that won the race.
 	q := &fakeInstallQueries{
 		rowID:      mustUUID(t, "44444444-4444-4444-4444-444444444444"),
 		appIDTaken: true,
@@ -152,7 +284,10 @@ func TestRegisterBYO_AppOwnedByAnotherAgent_MappedToConflict(t *testing.T) {
 		"11111111-1111-1111-1111-111111111111",
 		"22222222-2222-2222-2222-222222222222",
 	)); err != ErrAppOwnedByAnotherAgent {
-		t.Fatalf("app_id conflict = %v, want ErrAppOwnedByAnotherAgent", err)
+		t.Fatalf("upsert race = %v, want ErrAppOwnedByAnotherAgent", err)
+	}
+	if q.deleteCalled {
+		t.Error("a free app_id has no dead row to reclaim/delete")
 	}
 	if !q.upsertCalled {
 		t.Error("the upsert must run and trip the routing unique index")

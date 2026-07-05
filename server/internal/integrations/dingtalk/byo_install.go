@@ -48,8 +48,10 @@ type RegisterBYOParams struct {
 // the SAME DingTalk organization can host several of them, one per agent. The
 // stored config carries the AppKey as the routing key (config->>'app_id', equal
 // to the inbound event's robotCode for a Stream-mode robot); persistInstall keys
-// the row by (workspace, agent) and refuses a robot already bound to another
-// agent. The corp_id is left empty here and
+// the row by (workspace, agent), reclaims a DEAD prior binding of that AppKey
+// (orphaned, or revoked in any workspace) so the robot can move to this agent,
+// and refuses a LIVE owner — an active install on a present agent (archived or
+// not). The corp_id is left empty here and
 // backfilled from the first inbound event (chatbotCorpId), since the
 // AppKey/AppSecret alone do not reveal it. The dedicated Stream connection that
 // consumes the stored credentials lives in dingtalk_channel.go; this method only
@@ -85,12 +87,14 @@ func (s *InstallService) RegisterBYO(ctx context.Context, p RegisterBYOParams) (
 	}
 
 	// Persist one bot per agent (the row is keyed by workspace + agent). The
-	// stored config carries the AppKey for inbound routing; persistInstall refuses
-	// a robot already bound to another agent.
+	// stored config carries the AppKey for inbound routing; persistInstall reclaims
+	// a DEAD prior binding of that AppKey (orphaned, or revoked in any workspace)
+	// so the robot can move to this agent, and refuses a LIVE owner.
 	return s.persistInstall(ctx, installPersist{
 		wsID:        p.WorkspaceID,
 		agentID:     p.AgentID,
 		installerID: p.InitiatorID,
+		appID:       appKey,
 		configJSON:  cfgJSON,
 	})
 }

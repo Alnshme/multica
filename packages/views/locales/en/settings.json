@@ -391,7 +391,7 @@
     "disconnect": "Disconnect",
     "disconnecting": "Disconnecting…",
     "disconnect_confirm_title": "Disconnect this DingTalk bot?",
-    "disconnect_confirm_description": "The bot will stop receiving DingTalk messages for this workspace. The installation row is kept for audit; you can re-install later from the same Agent.",
+    "disconnect_confirm_description": "The bot will stop receiving DingTalk messages for this workspace. The installation row is kept for audit; you can reconnect the bot later.",
     "disconnect_confirm_cancel": "Cancel",
     "toast_disconnected": "Disconnected DingTalk bot",
     "toast_disconnect_failed": "Disconnect failed",

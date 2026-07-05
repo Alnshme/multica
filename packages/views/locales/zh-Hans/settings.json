@@ -391,7 +391,7 @@
     "disconnect": "断开连接",
     "disconnecting": "正在断开…",
     "disconnect_confirm_title": "断开此钉钉机器人？",
-    "disconnect_confirm_description": "该机器人将停止接收此工作区的钉钉消息。安装记录会保留以备审计；你之后可以从同一个 Agent 重新安装。",
+    "disconnect_confirm_description": "该机器人将停止接收此工作区的钉钉消息。安装记录会保留以备审计；你之后可以重新连接该机器人。",
     "disconnect_confirm_cancel": "取消",
     "toast_disconnected": "已断开钉钉机器人",
     "toast_disconnect_failed": "断开失败",
