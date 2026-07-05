@@ -54,6 +54,7 @@ export type WSEventType =
   | "issue_reaction:removed"
   | "chat:message"
   | "chat:done"
+  | "quick_create:done"
   | "chat:session_read"
   | "chat:session_deleted"
   | "chat:session_updated"
@@ -349,6 +350,18 @@ export interface ChatDonePayload {
   created_at?: string;
 }
 
+/**
+ * Broadcast when a chat-originated quick-create task finishes (success or
+ * failure): the server has appended the outcome to the session transcript.
+ * Content is informational; handlers refetch the transcript rather than
+ * trusting it.
+ */
+export interface QuickCreateDonePayload {
+  chat_session_id: string;
+  task_id?: string;
+  content?: string;
+}
+
 export interface ChatSessionReadPayload {
   chat_session_id: string;
 }
@@ -444,6 +457,7 @@ export interface WSEventPayloadMap {
   "activity:created": ActivityCreatedPayload;
   "chat:message": ChatMessageEventPayload;
   "chat:done": ChatDonePayload;
+  "quick_create:done": QuickCreateDonePayload;
   "chat:session_read": ChatSessionReadPayload;
   "chat:session_deleted": ChatSessionDeletedPayload;
   "chat:session_updated": unknown;
