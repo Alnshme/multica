@@ -8,6 +8,8 @@ export type {
   AgentInvocationTarget,
   AgentInvocationTargetInput,
   AgentTask,
+  CancelTaskResult,
+  CancelTaskState,
   AgentActivityBucket,
   AgentRunCount,
   TaskFailureReason,
