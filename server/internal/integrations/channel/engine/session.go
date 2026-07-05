@@ -41,7 +41,7 @@ type SessionQueries interface {
 	GetChannelChatSessionBinding(ctx context.Context, arg db.GetChannelChatSessionBindingParams) (db.ChannelChatSessionBinding, error)
 	CreateChatSession(ctx context.Context, arg db.CreateChatSessionParams) (db.ChatSession, error)
 	CreateChannelChatSessionBinding(ctx context.Context, arg db.CreateChannelChatSessionBindingParams) (db.ChannelChatSessionBinding, error)
-	RebindChannelChatSession(ctx context.Context, arg db.RebindChannelChatSessionParams) error
+	SupersedeChannelChatSessionBinding(ctx context.Context, arg db.SupersedeChannelChatSessionBindingParams) error
 	CreateChatMessage(ctx context.Context, arg db.CreateChatMessageParams) (db.ChatMessage, error)
 	TouchChatSession(ctx context.Context, id pgtype.UUID) error
 	GetMostRecentUserChatMessage(ctx context.Context, chatSessionID pgtype.UUID) (db.ChatMessage, error)
@@ -68,8 +68,8 @@ func (a dbSessionQueries) CreateChatSession(ctx context.Context, arg db.CreateCh
 func (a dbSessionQueries) CreateChannelChatSessionBinding(ctx context.Context, arg db.CreateChannelChatSessionBindingParams) (db.ChannelChatSessionBinding, error) {
 	return a.q.CreateChannelChatSessionBinding(ctx, arg)
 }
-func (a dbSessionQueries) RebindChannelChatSession(ctx context.Context, arg db.RebindChannelChatSessionParams) error {
-	return a.q.RebindChannelChatSession(ctx, arg)
+func (a dbSessionQueries) SupersedeChannelChatSessionBinding(ctx context.Context, arg db.SupersedeChannelChatSessionBindingParams) error {
+	return a.q.SupersedeChannelChatSessionBinding(ctx, arg)
 }
 func (a dbSessionQueries) CreateChatMessage(ctx context.Context, arg db.CreateChatMessageParams) (db.ChatMessage, error) {
 	return a.q.CreateChatMessage(ctx, arg)
@@ -223,18 +223,9 @@ func (s *ChatSession) createSessionAndBinding(ctx context.Context, in EnsureSess
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("create chat session: %w", err)
 	}
-	bindingConfig := in.BindingConfig
-	if len(bindingConfig) == 0 {
-		bindingConfig = []byte("{}")
-	}
-	if _, err := qtx.CreateChannelChatSessionBinding(ctx, db.CreateChannelChatSessionBindingParams{
-		ChatSessionID:  session.ID,
-		InstallationID: in.InstallationID,
-		ChannelType:    string(s.channelType),
-		ChannelChatID:  in.BindingKey,
-		ChatType:       string(in.ChatType),
-		Config:         bindingConfig,
-	}); err != nil {
+	// Return the raw insert error (unwrapped) so EnsureSession can detect the
+	// first-contact race via isUniqueViolation and re-read the winner's row.
+	if err := s.insertBinding(ctx, qtx, session.ID, in); err != nil {
 		return pgtype.UUID{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -243,10 +234,33 @@ func (s *ChatSession) createSessionAndBinding(ctx context.Context, in EnsureSess
 	return session.ID, nil
 }
 
-// rebindFreshSession creates a brand-new chat_session and repoints the existing
-// (installation, BindingKey) binding at it, in one transaction. The old session
-// is left intact (its transcript stays in Multica); only the binding moves, so
-// the next message resumes nothing and the chat reads as freshly started.
+// insertBinding creates the channel_chat_session_binding row for a session. The
+// config column is NOT NULL, so an empty BindingConfig defaults to "{}".
+func (s *ChatSession) insertBinding(ctx context.Context, qtx SessionQueries, sessionID pgtype.UUID, in EnsureSessionInput) error {
+	bindingConfig := in.BindingConfig
+	if len(bindingConfig) == 0 {
+		bindingConfig = []byte("{}")
+	}
+	_, err := qtx.CreateChannelChatSessionBinding(ctx, db.CreateChannelChatSessionBindingParams{
+		ChatSessionID:  sessionID,
+		InstallationID: in.InstallationID,
+		ChannelType:    string(s.channelType),
+		ChannelChatID:  in.BindingKey,
+		ChatType:       string(in.ChatType),
+		Config:         bindingConfig,
+	})
+	return err
+}
+
+// rebindFreshSession creates a brand-new chat_session and rotates the
+// (installation, BindingKey) chat onto it, in one transaction. The old session
+// is left intact (its transcript stays in Multica), and — crucially — so is its
+// binding row: rather than repoint the single row (which would orphan the
+// outbound reverse-lookup of any still-in-flight reply on the old session), the
+// current binding is superseded (marked inactive, retained) and a fresh active
+// binding is inserted. The next message resumes nothing and the chat reads as
+// freshly started, while a late completion on the old session can still reach
+// this chat.
 func (s *ChatSession) rebindFreshSession(ctx context.Context, in EnsureSessionInput) (pgtype.UUID, error) {
 	tx, err := s.tx.Begin(ctx)
 	if err != nil {
@@ -264,12 +278,14 @@ func (s *ChatSession) rebindFreshSession(ctx context.Context, in EnsureSessionIn
 	if err != nil {
 		return pgtype.UUID{}, fmt.Errorf("create fresh chat session: %w", err)
 	}
-	if err := qtx.RebindChannelChatSession(ctx, db.RebindChannelChatSessionParams{
-		ChatSessionID:  session.ID,
+	if err := qtx.SupersedeChannelChatSessionBinding(ctx, db.SupersedeChannelChatSessionBindingParams{
 		InstallationID: in.InstallationID,
 		ChannelChatID:  in.BindingKey,
 	}); err != nil {
-		return pgtype.UUID{}, fmt.Errorf("rebind chat session: %w", err)
+		return pgtype.UUID{}, fmt.Errorf("supersede chat session binding: %w", err)
+	}
+	if err := s.insertBinding(ctx, qtx, session.ID, in); err != nil {
+		return pgtype.UUID{}, fmt.Errorf("bind fresh chat session: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return pgtype.UUID{}, fmt.Errorf("commit: %w", err)

@@ -330,9 +330,11 @@ RETURNING *;
 
 -- name: GetChannelChatSessionBinding :one
 -- Lookup-by-channel-chat: the inbound dispatcher finds the existing
--- chat_session before deciding whether to create one.
+-- chat_session before deciding whether to create one. Scoped to the ACTIVE
+-- binding — /new supersedes the current row and inserts a fresh one, so a chat
+-- may carry retained inactive rows alongside its single active binding.
 SELECT * FROM channel_chat_session_binding
-WHERE installation_id = $1 AND channel_chat_id = $2;
+WHERE installation_id = $1 AND channel_chat_id = $2 AND active;
 
 -- name: GetChannelChatSessionBindingBySession :one
 -- Reverse lookup for the outbound patcher: given a chat_session_id, find
@@ -351,17 +353,17 @@ SET last_message_id = sqlc.narg('last_message_id'),
     last_thread_id  = sqlc.narg('last_thread_id')
 WHERE chat_session_id = $1;
 
--- name: RebindChannelChatSession :exec
--- Repoint an existing (installation, channel_chat_id) binding at a brand-new
--- chat_session, clearing the reply-target pointers. Used by the /new command so
--- a conversation can start a genuinely fresh chat_session (new transcript, no
--- resume) without abandoning its stable isolation key.
+-- name: SupersedeChannelChatSessionBinding :exec
+-- Mark the current active binding for a chat inactive so /new can insert a
+-- brand-new active binding under the same isolation key. The superseded row is
+-- retained (not moved or deleted) so a still-in-flight reply on the old
+-- chat_session stays reverse-resolvable (GetChannelChatSessionBindingBySession)
+-- to this chat instead of being silently dropped.
 UPDATE channel_chat_session_binding
-SET chat_session_id = sqlc.arg('chat_session_id'),
-    last_message_id = NULL,
-    last_thread_id  = NULL
+SET active = false
 WHERE installation_id = sqlc.arg('installation_id')
-  AND channel_chat_id = sqlc.arg('channel_chat_id');
+  AND channel_chat_id = sqlc.arg('channel_chat_id')
+  AND active;
 
 -- name: DeleteChannelChatSessionBindingBySession :exec
 -- Application-layer integrity (replaces the old chat_session-FK ON DELETE

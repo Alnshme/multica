@@ -41,9 +41,10 @@ type fakeSessionQueries struct {
 	messages        []string
 	touched         int
 	replyTargets    int
-	rebinds         int
-	lastTitle       string // title of the most recent CreateChatSession
-	lastConfig      []byte // config of the most recent CreateChannelChatSessionBinding
+	supersedes      int
+	sessionRows     map[pgtype.UUID]bool // every session that has a binding row; supersede must NOT remove it
+	lastTitle       string               // title of the most recent CreateChatSession
+	lastConfig      []byte               // config of the most recent CreateChannelChatSessionBinding
 
 	prevMessage      *string // GetMostRecentUserChatMessage result; nil → ErrNoRows
 	prevLookups      int     // GetMostRecentUserChatMessage call count
@@ -58,7 +59,7 @@ type fakeSessionQueries struct {
 }
 
 func newFake() *fakeSessionQueries {
-	return &fakeSessionQueries{bindings: map[string]pgtype.UUID{}, markRows: 1}
+	return &fakeSessionQueries{bindings: map[string]pgtype.UUID{}, sessionRows: map[pgtype.UUID]bool{}, markRows: 1}
 }
 
 func bindKey(inst pgtype.UUID, chat string) string { return fmt.Sprintf("%x|%s", inst.Bytes, chat) }
@@ -79,9 +80,14 @@ func (f *fakeSessionQueries) CreateChatSession(_ context.Context, arg db.CreateC
 	return db.ChatSession{ID: uid(f.nextSession)}, nil
 }
 
-func (f *fakeSessionQueries) RebindChannelChatSession(_ context.Context, arg db.RebindChannelChatSessionParams) error {
-	f.rebinds++
-	f.bindings[bindKey(arg.InstallationID, arg.ChannelChatID)] = arg.ChatSessionID
+// SupersedeChannelChatSessionBinding marks the chat's ACTIVE binding inactive:
+// it drops the "current session for this chat" mapping so a fresh insert can
+// take its place, but must NOT forget the superseded session's row (that
+// retention is the whole point of the /new fix — its in-flight reply stays
+// reverse-resolvable).
+func (f *fakeSessionQueries) SupersedeChannelChatSessionBinding(_ context.Context, arg db.SupersedeChannelChatSessionBindingParams) error {
+	f.supersedes++
+	delete(f.bindings, bindKey(arg.InstallationID, arg.ChannelChatID))
 	return nil
 }
 
@@ -90,9 +96,11 @@ func (f *fakeSessionQueries) CreateChannelChatSessionBinding(_ context.Context, 
 	if f.createBindingErr != nil {
 		// Simulate the race winner having committed its binding first.
 		f.bindings[bindKey(arg.InstallationID, arg.ChannelChatID)] = f.raceWinner
+		f.sessionRows[f.raceWinner] = true
 		return db.ChannelChatSessionBinding{}, f.createBindingErr
 	}
 	f.bindings[bindKey(arg.InstallationID, arg.ChannelChatID)] = arg.ChatSessionID
+	f.sessionRows[arg.ChatSessionID] = true
 	return db.ChannelChatSessionBinding{ChatSessionID: arg.ChatSessionID}, nil
 }
 
@@ -161,8 +169,17 @@ func TestEnsureSession_FreshRotatesToNewSession(t *testing.T) {
 	if id1 == id2 {
 		t.Fatal("/new must rotate to a brand-new chat_session")
 	}
-	if f.rebinds != 1 {
-		t.Fatalf("expected exactly one rebind, got %d", f.rebinds)
+	if f.supersedes != 1 {
+		t.Fatalf("expected exactly one supersede, got %d", f.supersedes)
+	}
+	// The fix: /new supersedes (does NOT move or delete) the old binding, so the
+	// old session's row survives and its still-in-flight reply stays
+	// reverse-resolvable to this chat.
+	if !f.sessionRows[id1] {
+		t.Fatal("/new must retain the superseded session's binding row, not orphan it")
+	}
+	if !f.sessionRows[id2] {
+		t.Fatal("the fresh session must have its own binding row")
 	}
 	// A subsequent normal message resumes the rotated-in session, not the old one.
 	id3, err := s.EnsureSession(context.Background(), base)
